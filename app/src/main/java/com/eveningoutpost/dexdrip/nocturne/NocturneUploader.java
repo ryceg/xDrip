@@ -24,6 +24,7 @@ import org.nightscoutfoundation.nocturne.api.ActivityApi;
 import org.nightscoutfoundation.nocturne.api.BasalInjectionApi;
 import org.nightscoutfoundation.nocturne.api.BolusApi;
 import org.nightscoutfoundation.nocturne.api.CalibrationApi;
+import org.nightscoutfoundation.nocturne.api.CarbIntakeApi;
 import org.nightscoutfoundation.nocturne.api.DeviceEventApi;
 import org.nightscoutfoundation.nocturne.api.HeartRateApi;
 import org.nightscoutfoundation.nocturne.api.MeterGlucoseApi;
@@ -121,6 +122,15 @@ public class NocturneUploader {
     }
 
     /**
+     * Test seam: drives the real stream methods against a client whose base
+     * path points at a mock server.
+     */
+    NocturneUploader(final ApiClient apiClient) {
+        this.ready = true;
+        this.apiClient = apiClient;
+    }
+
+    /**
      * Main upload entry point called from UploaderTask.
      */
     public boolean upload(final List<BgReading> bgReadings,
@@ -189,7 +199,7 @@ public class NocturneUploader {
             requests.add(mapBgReading(reading));
         }
         try {
-            new SensorGlucoseApi(apiClient).sensorGlucoseCreateSensorGlucoseBulk(requests);
+            send(new SensorGlucoseApi(apiClient).sensorGlucoseCreateBulkCall(requests, null));
             UserError.Log.d(TAG, "Uploaded " + requests.size() + " SGV readings");
             return true;
         } catch (Exception e) {
@@ -205,7 +215,7 @@ public class NocturneUploader {
         for (final com.eveningoutpost.dexdrip.models.Calibration cal : calibrations) {
             if (cal.slope == 0) continue; // skip invalid calibrations
             try {
-                api.calibrationCreate(mapCalibration(cal.timestamp, cal.slope, cal.intercept, cal.first_scale));
+                send(api.calibrationCreateCall(mapCalibration(cal.timestamp, cal.slope, cal.intercept, cal.first_scale), null));
             } catch (Exception e) {
                 logFailure("Calibration upload", e);
                 allOk = false;
@@ -220,7 +230,7 @@ public class NocturneUploader {
         final MeterGlucoseApi api = new MeterGlucoseApi(apiClient);
         for (final BloodTest bt : bloodTests) {
             try {
-                api.meterGlucoseCreate(mapBloodTest(bt.mgdl, bt.timestamp, bt.source));
+                send(api.meterGlucoseCreateCall(mapBloodTest(bt.mgdl, bt.timestamp, bt.source), null));
             } catch (Exception e) {
                 logFailure("Blood test upload", e);
                 allOk = false;
@@ -236,6 +246,7 @@ public class NocturneUploader {
         final BolusApi bolusApi = new BolusApi(apiClient);
         final BasalInjectionApi basalInjectionApi = new BasalInjectionApi(apiClient);
         final NutritionApi nutritionApi = new NutritionApi(apiClient);
+        final CarbIntakeApi carbIntakeApi = new CarbIntakeApi(apiClient);
         final NoteApi noteApi = new NoteApi(apiClient);
         final DeviceEventApi deviceEventApi = new DeviceEventApi(apiClient);
 
@@ -243,7 +254,7 @@ public class NocturneUploader {
             try {
                 switch (routeTreatment(t)) {
                     case DEVICE_EVENT:
-                        deviceEventApi.deviceEventCreate(mapDeviceEvent(t.timestamp, t.eventType, t.notes, t.uuid));
+                        send(deviceEventApi.deviceEventCreateCall(mapDeviceEvent(t.timestamp, t.eventType, t.notes, t.uuid), null));
                         break;
                     case MEAL:
                         // Split out any long-acting component so basal doses aren't
@@ -255,18 +266,18 @@ public class NocturneUploader {
                         if (mealInjections != null) {
                             for (final InsulinInjection inj : mealInjections) {
                                 if (inj.getUnits() > 0 && isBasal(inj)) {
-                                    basalInjectionApi.basalInjectionCreate(
-                                            mapBasalInjection(t.timestamp, inj.getUnits(), inj.getInsulin(), suffixedSyncId(t.uuid, mealBasalCount++)));
+                                    send(basalInjectionApi.basalInjectionCreateCall(
+                                            mapBasalInjection(t.timestamp, inj.getUnits(), inj.getInsulin(), suffixedSyncId(t.uuid, mealBasalCount++)), null));
                                     basalUnits += inj.getUnits();
                                 }
                             }
                         }
                         final double mealInsulin = t.insulin - basalUnits;
                         if (mealInsulin > 0) {
-                            nutritionApi.nutritionCreateMeal(mapMeal(t.timestamp, mealInsulin, t.carbs, t.uuid));
+                            send(nutritionApi.nutritionCreateMealCall(mapMeal(t.timestamp, mealInsulin, t.carbs, t.uuid), null));
                         } else {
                             // All the insulin was basal — the carbs stand alone.
-                            nutritionApi.nutritionCreateCarbIntake(mapCarbIntake(t.timestamp, t.carbs, t.uuid));
+                            send(carbIntakeApi.carbIntakeCreateCall(mapCarbIntake(t.timestamp, t.carbs, t.uuid), null));
                         }
                         break;
                     case BOLUS:
@@ -278,24 +289,24 @@ public class NocturneUploader {
                                 if (inj.getUnits() > 0) {
                                     // Long-acting doses belong to a separate Nocturne resource
                                     if (isBasal(inj)) {
-                                        basalInjectionApi.basalInjectionCreate(
-                                                mapBasalInjection(t.timestamp, inj.getUnits(), inj.getInsulin(), suffixedSyncId(t.uuid, basalCount++)));
+                                        send(basalInjectionApi.basalInjectionCreateCall(
+                                                mapBasalInjection(t.timestamp, inj.getUnits(), inj.getInsulin(), suffixedSyncId(t.uuid, basalCount++)), null));
                                     } else {
-                                        bolusApi.bolusCreate(mapBolus(t.timestamp, inj.getUnits(), inj.getInsulin(), suffixedSyncId(t.uuid, bolusCount++)));
+                                        send(bolusApi.bolusCreateCall(mapBolus(t.timestamp, inj.getUnits(), inj.getInsulin(), suffixedSyncId(t.uuid, bolusCount++)), null));
                                     }
                                 }
                             }
                         } else {
                             // No per-injection detail, so nothing identifies the insulin
                             // profile: the treatment total can only be sent as a bolus.
-                            bolusApi.bolusCreate(mapBolus(t.timestamp, t.insulin, null, t.uuid));
+                            send(bolusApi.bolusCreateCall(mapBolus(t.timestamp, t.insulin, null, t.uuid), null));
                         }
                         break;
                     case CARBS:
-                        nutritionApi.nutritionCreateCarbIntake(mapCarbIntake(t.timestamp, t.carbs, t.uuid));
+                        send(carbIntakeApi.carbIntakeCreateCall(mapCarbIntake(t.timestamp, t.carbs, t.uuid), null));
                         break;
                     case NOTE:
-                        noteApi.noteCreate(mapNote(t.timestamp, t.notes, t.eventType, t.uuid));
+                        send(noteApi.noteCreateCall(mapNote(t.timestamp, t.notes, t.eventType, t.uuid), null));
                         break;
                     case SKIP:
                     default:
@@ -314,7 +325,7 @@ public class NocturneUploader {
         boolean allOk = true;
 
         final BolusApi bolusApi = new BolusApi(apiClient);
-        final NutritionApi nutritionApi = new NutritionApi(apiClient);
+        final CarbIntakeApi carbIntakeApi = new CarbIntakeApi(apiClient);
         final NoteApi noteApi = new NoteApi(apiClient);
         final DeviceEventApi deviceEventApi = new DeviceEventApi(apiClient);
 
@@ -333,7 +344,7 @@ public class NocturneUploader {
         for (final String uuid : uuids) {
             DeleteOutcome outcome = DeleteOutcome.NOT_FOUND;
             outcome = outcome.merge(deleteBySyncId(() -> bolusApi.bolusDeleteBySyncIdentifier(DATA_SOURCE, uuid), "bolus", uuid));
-            outcome = outcome.merge(deleteBySyncId(() -> nutritionApi.nutritionDeleteCarbIntakeBySyncIdentifier(DATA_SOURCE, uuid), "carbs", uuid));
+            outcome = outcome.merge(deleteBySyncId(() -> carbIntakeApi.carbIntakeDeleteBySyncIdentifier(DATA_SOURCE, uuid), "carbs", uuid));
             outcome = outcome.merge(deleteBySyncId(() -> noteApi.noteDeleteBySyncIdentifier(DATA_SOURCE, uuid), "note", uuid));
             outcome = outcome.merge(deleteBySyncId(() -> deviceEventApi.deviceEventDeleteBySyncIdentifier(DATA_SOURCE, uuid), "device event", uuid));
             if (outcome == DeleteOutcome.NOT_FOUND) {
@@ -388,7 +399,7 @@ public class NocturneUploader {
             requests.add(mapHeartRate(hr));
         }
         try {
-            new HeartRateApi(apiClient).heartRateCreateHeartRates(requests);
+            send(new HeartRateApi(apiClient).heartRateCreateHeartRatesCall(requests, null));
             PersistentStore.setLong(HR_WATERMARK_KEY, readings.get(readings.size() - 1).timestamp + 1);
             UserError.Log.d(TAG, "Uploaded " + requests.size() + " heart rate readings");
         } catch (Exception e) {
@@ -406,7 +417,7 @@ public class NocturneUploader {
             requests.add(mapStepCount(step));
         }
         try {
-            new StepCountApi(apiClient).stepCountCreateStepCounts(requests);
+            send(new StepCountApi(apiClient).stepCountCreateStepCountsCall(requests, null));
             PersistentStore.setLong(STEPS_WATERMARK_KEY, readings.get(readings.size() - 1).timestamp + 1);
             UserError.Log.d(TAG, "Uploaded " + requests.size() + " step count readings");
         } catch (Exception e) {
@@ -426,8 +437,8 @@ public class NocturneUploader {
                     .battery(PowerStateReceiver.getBatteryLevel())
                     .isCharging(PowerStateReceiver.is_power_connected())
                     .type("phone");
-            new UploaderSnapshotApi(apiClient)
-                    .uploaderSnapshotCreateUploaderSnapshots(Collections.singletonList(snapshot));
+            send(new UploaderSnapshotApi(apiClient)
+                    .uploaderSnapshotCreateUploaderSnapshotsCall(Collections.singletonList(snapshot), null));
         } catch (Exception e) {
             logFailure("Device status upload", e);
         }
@@ -452,12 +463,24 @@ public class NocturneUploader {
                         .enteredBy("xDrip+"));
                 highestTimestamp = Math.max(highestTimestamp, reading.timestamp);
             }
-            new ActivityApi(apiClient).activityCreateActivities(requests);
+            send(new ActivityApi(apiClient).activityCreateActivitiesCall(requests, null));
             PersistentStore.setLong(MOTION_WATERMARK_KEY, highestTimestamp + 1);
             UserError.Log.d(TAG, "Uploaded " + requests.size() + " motion tracking readings");
         } catch (Exception e) {
             logFailure("Motion tracking upload", e);
         }
+    }
+
+    /**
+     * Sends a write and counts any 2xx as success without parsing the response.
+     * xDrip never reads what the server echoes back, and parsing it into the
+     * generated models makes a stored upload look failed whenever the server's
+     * response is ahead of the pinned SDK (e.g. the {@code legacyApiId} field
+     * that SDK 0.2.4 rejected). The queue would then retry and re-send data the
+     * server already has. Non-2xx responses still throw {@link ApiException}.
+     */
+    private void send(final okhttp3.Call call) throws ApiException {
+        apiClient.execute(call);
     }
 
     private static void logFailure(final String what, final Exception e) {
